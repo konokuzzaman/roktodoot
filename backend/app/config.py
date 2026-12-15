@@ -36,8 +36,11 @@ class Settings(BaseSettings):
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
-    # Alternative to SMTP: Resend API key.
+    # Alternative to SMTP (works over HTTPS port 443 on free hosts that block SMTP):
+    brevo_api_key: str = ""
     resend_api_key: str = ""
+    email_webhook_url: str = ""  # e.g. Google Apps Script Web App URL
+    email_webhook_secret: str = ""
     email_from: str = ""  # defaults to "RoktoDoot <SMTP_USER>"
     # Addresses at these domains are never emailed (the seeded demo accounts).
     email_skip_domains: str = "demo.roktodoot.org,test.org"

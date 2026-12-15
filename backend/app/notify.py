@@ -11,6 +11,7 @@ import logging
 import smtplib
 import threading
 from email.message import EmailMessage
+from email.utils import parseaddr
 
 import httpx
 from sqlalchemy.orm import Session
@@ -161,19 +162,80 @@ def _should_send(to: str) -> bool:
     return to.rsplit("@", 1)[1].lower() not in s.email_skip_domain_list
 
 
+def _has_mail_transport(s) -> bool:
+    return bool(
+        s.brevo_api_key or s.resend_api_key or s.email_webhook_url or (s.smtp_user and s.smtp_password)
+    )
+
+
 def send_email(to: str, subject: str, body: str, html_body: str | None = None) -> None:
     """Send now on a background thread. Logs instead when email is not set up."""
     s = get_settings()
-    if not _should_send(to) or not (s.smtp_user and s.smtp_password) and not s.resend_api_key:
+    if not _should_send(to) or not _has_mail_transport(s):
         log.info("[email mock] to %s: %s", to, subject)
         return
     threading.Thread(target=_deliver, args=(to, subject, body, html_body), daemon=True).start()
 
 
+def _send_via_brevo(s, to: str, subject: str, body: str, html_body: str | None) -> None:
+    name, addr = parseaddr(s.sender)
+    if not addr:
+        addr = s.smtp_user or "noreply@roktodoot.example"
+    payload: dict = {
+        "sender": {"name": name or "RoktoDoot", "email": addr},
+        "to": [{"email": to}],
+        "subject": subject,
+        "textContent": body,
+    }
+    if html_body:
+        payload["htmlContent"] = html_body
+    httpx.post(
+        "https://api.brevo.com/v3/smtp/email",
+        headers={"api-key": s.brevo_api_key, "Content-Type": "application/json"},
+        json=payload,
+        timeout=10,
+    ).raise_for_status()
+
+
+def _send_via_resend(s, to: str, subject: str, body: str, html_body: str | None) -> None:
+    payload: dict = {"from": s.sender, "to": [to], "subject": subject, "text": body}
+    if html_body:
+        payload["html"] = html_body
+    httpx.post(
+        "https://api.resend.com/emails",
+        headers={"Authorization": f"Bearer {s.resend_api_key}"},
+        json=payload,
+        timeout=10,
+    ).raise_for_status()
+
+
+def _send_via_webhook(s, to: str, subject: str, body: str, html_body: str | None) -> None:
+    payload: dict = {"to": to, "subject": subject, "text": body}
+    if html_body:
+        payload["html"] = html_body
+    if s.email_webhook_secret:
+        payload["secret"] = s.email_webhook_secret
+    # follow_redirects=True handles Google Apps Script Web App 302 responses cleanly.
+    resp = httpx.post(s.email_webhook_url, json=payload, follow_redirects=True, timeout=15)
+    resp.raise_for_status()
+    ctype = resp.headers.get("content-type", "").lower()
+    if "text/html" in ctype:
+        raise ValueError("Webhook returned HTML (ensure Apps Script access is set to 'Anyone')")
+    if "application/json" in ctype and resp.json().get("ok") is False:
+        raise ValueError(f"Webhook rejected email: {resp.text}")
+
+
 def _deliver(to: str, subject: str, body: str, html_body: str | None) -> None:
+    """Deliver email via HTTPS API first (Render Free blocks SMTP 25/465/587), else SMTP."""
     s = get_settings()
     try:
-        if s.smtp_user and s.smtp_password:
+        if s.brevo_api_key:
+            _send_via_brevo(s, to, subject, body, html_body)
+        elif s.resend_api_key:
+            _send_via_resend(s, to, subject, body, html_body)
+        elif s.email_webhook_url:
+            _send_via_webhook(s, to, subject, body, html_body)
+        else:
             msg = EmailMessage()
             msg["From"] = s.sender
             msg["To"] = to
@@ -185,16 +247,6 @@ def _deliver(to: str, subject: str, body: str, html_body: str | None) -> None:
                 smtp.starttls()
                 smtp.login(s.smtp_user, s.smtp_password)
                 smtp.send_message(msg)
-        else:
-            payload = {"from": s.sender, "to": [to], "subject": subject, "text": body}
-            if html_body:
-                payload["html"] = html_body
-            httpx.post(
-                "https://api.resend.com/emails",
-                headers={"Authorization": f"Bearer {s.resend_api_key}"},
-                json=payload,
-                timeout=10,
-            ).raise_for_status()
         log.info("Email sent to %s: %s", to, subject)
-    except (smtplib.SMTPException, OSError, httpx.HTTPError) as e:  # never let email failure break the flow
+    except (smtplib.SMTPException, OSError, httpx.HTTPError, ValueError) as e:  # never let email failure break the flow
         log.warning("Email to %s failed: %s", to, e)
